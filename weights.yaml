@@ -1,1 +1,5 @@
-files: []
+files:
+  - repo: arena-rosnav/cd-sarl
+    filename: rl_model.pth
+    dest: model/rl_model.pth
+    sha256: d1a3da16736809bf3e0f90a5743630972d9f4ac3fa2c7ef2f833244eff1ac4b8

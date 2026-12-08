@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import configparser
+import hashlib
+import os
 import pathlib
+from collections.abc import Mapping
 
 from arena_planners.sdk import load_manifest, main_loop
 from policy import SARLPolicy
@@ -13,33 +16,112 @@ _V_PREF: float = 1.0
 _RADIUS: float = 0.3
 _TIME_STEP: float = 0.25
 _ABSENT_DIST: float = 15.0  # crowd_sim parks absent humans at (15, 15)
+_HF_REPO = "arena-rosnav/cd-sarl"
+_HF_FILENAME = "rl_model.pth"
+_EXPECTED_SHA256 = "d1a3da16736809bf3e0f90a5743630972d9f4ac3fa2c7ef2f833244eff1ac4b8"
 
 _policy: SARLPolicy | None = None
 
 
-def _build_policy() -> SARLPolicy:
+def _resolve_weights_path(explicit: pathlib.Path | None = None) -> pathlib.Path:
+    """Locate trained SARL weights from model/rl_model.pth or pre-populated HF cache; raise RuntimeError if absent."""
+    if explicit is not None:
+        if not explicit.is_file() or explicit.stat().st_size == 0:
+            raise RuntimeError(f"CrowdNav trained weights missing or empty at {explicit}")
+        return explicit
+
+    local_dest = pathlib.Path(__file__).parent / "model" / _HF_FILENAME
+    if local_dest.is_file() and local_dest.stat().st_size > 0:
+        return local_dest
+
+    # Check pre-populated container weights directories ($ARENA_HF_WEIGHTS_DIR / $HF_HOME).
+    hf_weights_dir = os.environ.get("ARENA_HF_WEIGHTS_DIR", "")
+    if hf_weights_dir:
+        for cand in (
+            pathlib.Path(hf_weights_dir) / "cd-sarl" / _HF_FILENAME,
+            pathlib.Path(hf_weights_dir) / "crowdnav" / _HF_FILENAME,
+            pathlib.Path(hf_weights_dir) / _HF_FILENAME,
+        ):
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+
+    hub_roots: list[pathlib.Path] = []
+    if os.environ.get("HF_HUB_CACHE"):
+        hub_roots.append(pathlib.Path(os.environ["HF_HUB_CACHE"]).expanduser())
+    if os.environ.get("HF_HOME"):
+        hub_roots.append(pathlib.Path(os.environ["HF_HOME"]).expanduser() / "hub")
+    repo_dir_name = "models--" + _HF_REPO.replace("/", "--")
+    for hub_root in hub_roots:
+        snaps = hub_root / repo_dir_name / "snapshots"
+        if snaps.is_dir():
+            for cand in sorted(snaps.glob(f"*/{_HF_FILENAME}")):
+                if cand.is_file() and cand.stat().st_size > 0:
+                    if hashlib.sha256(cand.read_bytes()).hexdigest() == _EXPECTED_SHA256:
+                        return cand
+
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        cached = try_to_load_from_cache(repo_id=_HF_REPO, filename=_HF_FILENAME)
+        if isinstance(cached, str):
+            cpath = pathlib.Path(cached)
+            if cpath.is_file() and cpath.stat().st_size > 0:
+                digest = hashlib.sha256(cpath.read_bytes()).hexdigest()
+                if digest == _EXPECTED_SHA256:
+                    return cpath
+    except Exception:
+        pass
+
+    raise RuntimeError(f"CrowdNav trained weights missing at {local_dest} (expected {_HF_REPO}/{_HF_FILENAME}); refusing to run with random weights. Run `arena feature planners add crowdnav` or pre-populate HF_HOME.")
+
+
+def _build_policy(weights_path: pathlib.Path | None = None, *, device: str | None = None) -> SARLPolicy:
+    import torch
+
+    resolved_weights = _resolve_weights_path(weights_path)
     config_path = pathlib.Path(__file__).parent / "configs" / "policy.config"
+    if not config_path.is_file():
+        raise RuntimeError(f"CrowdNav policy.config missing at {config_path}")
+
     config = configparser.RawConfigParser()
     config.read(str(config_path))
     p = SARLPolicy()
     p.configure(config)
-    weights = pathlib.Path(__file__).parent / "model" / "rl_model.pth"
-    if weights.exists():
-        import torch
 
-        p.model.load_state_dict(torch.load(str(weights), map_location="cpu"), strict=True)
-    p.set_device("cpu")
+    target_device = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
+    try:
+        state_dict = torch.load(str(resolved_weights), map_location=target_device, weights_only=True)
+    except TypeError:
+        state_dict = torch.load(str(resolved_weights), map_location=target_device)
+    except Exception as exc:
+        raise RuntimeError(f"CrowdNav failed loading checkpoint {resolved_weights}: {exc}") from exc
+
+    if not isinstance(state_dict, Mapping) or len(state_dict) == 0:
+        raise RuntimeError(f"CrowdNav checkpoint {resolved_weights} does not contain a non-empty state_dict")
+
+    try:
+        p.model.load_state_dict(state_dict, strict=True)
+    except Exception as exc:
+        raise RuntimeError(f"CrowdNav strict state_dict load failed for {resolved_weights}: {exc}") from exc
+
+    p.model.to(target_device)
+    p.set_device(target_device)
     p.set_phase("test")
     p.time_step = _TIME_STEP
     p.query_env = False
     return p
 
 
-def step(features: dict) -> list[float]:
-    """Map features dict to CrowdNav action, return [v, omega]."""
+def _ensure_policy() -> SARLPolicy:
     global _policy
     if _policy is None:
         _policy = _build_policy()
+    return _policy
+
+
+def step(features: dict) -> list[float]:
+    """Map features dict to CrowdNav action, return [vx, vy]."""
+    pol = _ensure_policy()
 
     robot_pose = features.get("robot_pose")
     robot_state = features.get("robot_state")
@@ -73,23 +155,20 @@ def step(features: dict) -> list[float]:
             )
 
     if not human_states:
-        # SARL's attention layer is undefined over an empty crowd, and upstream
-        # crowd_sim never produces one. Pad with a stationary human far outside the
-        # sensing horizon, matching how dsrnn fills absent humans, so the policy
-        # still runs instead of being replaced by straight-line pursuit.
         human_states.append(ObservableState(px + _ABSENT_DIST, py + _ABSENT_DIST, 0.0, 0.0, _RADIUS))
 
     joint_state = JointState(self_state, human_states)
-    action = _policy.predict(joint_state)
+    action = pol.predict(joint_state)
     return [float(action.vx), float(action.vy)]
 
 
 def on_reset(episode_id: str, initial_state: dict | None) -> None:
-    global _policy
+    del episode_id, initial_state
     if _policy is not None:
         _policy.action_space = None
 
 
 if __name__ == "__main__":
     manifest = load_manifest(pathlib.Path(__file__).parent / "planner.yaml")
+    _ensure_policy()
     main_loop(step, manifest=manifest, on_reset=on_reset)
