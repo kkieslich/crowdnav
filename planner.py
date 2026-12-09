@@ -125,25 +125,34 @@ def _ensure_policy() -> SARLPolicy:
 
 
 def _filter_nearby_humans(px: float, py: float, peds: object) -> list[ObservableState]:
-    if peds is None:
+    if not peds and not isinstance(peds, np.ndarray):
         return []
-    arr = np.asarray(peds, dtype=np.float64)
-    if arr.size == 0:
+    if isinstance(peds, np.ndarray):
+        if peds.size == 0:
+            return []
+        arr = peds.reshape(1, -1) if peds.ndim == 1 else peds
+        dx = arr[:, 1] - px
+        dy = arr[:, 2] - py
+        d2 = dx * dx + dy * dy
+        idx = np.flatnonzero(d2 <= _SENSING_HORIZON_SQ)
+        if idx.size == 0:
+            return []
+        if idx.size > _MAX_NEARBY_HUMANS:
+            idx = idx[np.argsort(d2[idx], kind="mergesort")[:_MAX_NEARBY_HUMANS]]
+        return [ObservableState(float(r[1]), float(r[2]), float(r[3]), float(r[4]), _RADIUS) for r in arr[idx]]
+
+    h_sq = _SENSING_HORIZON_SQ
+    nearby = [
+        (d2, ped)
+        for ped in peds  # type: ignore[union-attr]
+        if (d2 := (ped[1] - px) * (ped[1] - px) + (ped[2] - py) * (ped[2] - py)) <= h_sq
+    ]
+    if not nearby:
         return []
-    if arr.ndim == 1:
-        arr = arr.reshape(1, -1)
-    dx = arr[:, 1] - px
-    dy = arr[:, 2] - py
-    d2 = dx * dx + dy * dy
-    idx = np.flatnonzero(d2 <= _SENSING_HORIZON_SQ)
-    if idx.size == 0:
-        return []
-    if idx.size > _MAX_NEARBY_HUMANS:
-        sub_d2 = d2[idx]
-        order = np.argsort(sub_d2, kind="mergesort")[:_MAX_NEARBY_HUMANS]
-        idx = idx[order]
-    sel = arr[idx]
-    return [ObservableState(float(r[1]), float(r[2]), float(r[3]), float(r[4]), _RADIUS) for r in sel]
+    if len(nearby) > _MAX_NEARBY_HUMANS:
+        nearby.sort(key=lambda item: item[0])
+        nearby = nearby[:_MAX_NEARBY_HUMANS]
+    return [ObservableState(float(p[1]), float(p[2]), float(p[3]), float(p[4]), _RADIUS) for _, p in nearby]
 
 
 def step(features: dict) -> list[float]:
