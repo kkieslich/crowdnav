@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import abc
+import contextlib
 import itertools
 import logging
 
 import numpy as np
 import torch
 import torch.nn as nn
-
 from state import ActionRot, ActionXY, FullState, ObservableState
+
+_ABSENT_HUMAN_OFFSET: float = 15.0
 
 
 def _mlp(input_dim: int, mlp_dims: list[int], last_relu: bool = False) -> nn.Sequential:
@@ -77,6 +79,7 @@ class _CADRL(_Policy):
         self.rotation_samples = None
         self.query_env = None
         self.action_space = None
+        self._action_table: np.ndarray | None = None
         self.speeds = None
         self.rotations = None
         self.action_values = None
@@ -128,6 +131,10 @@ class _CADRL(_Policy):
         self.speeds = speeds
         self.rotations = rotations
         self.action_space = action_space
+        if holonomic:
+            self._action_table = np.array([(float(a.vx), float(a.vy)) for a in action_space], dtype=np.float64)
+        else:
+            self._action_table = np.array([(float(a.v), float(a.r)) for a in action_space], dtype=np.float64)
 
     def propagate(self, state, action):
         if isinstance(state, ObservableState):
@@ -169,37 +176,27 @@ class _CADRL(_Policy):
 
     def rotate(self, state: torch.Tensor) -> torch.Tensor:
         """Transform to agent-centric coordinates. Input: (batch, state_length)."""
-        batch = state.shape[0]
-        dx = (state[:, 5] - state[:, 0]).reshape((batch, -1))
-        dy = (state[:, 6] - state[:, 1]).reshape((batch, -1))
-        rot = torch.atan2(state[:, 6] - state[:, 1], state[:, 5] - state[:, 0])
-        dg = torch.norm(torch.cat([dx, dy], dim=1), 2, dim=1, keepdim=True)
-        v_pref = state[:, 7].reshape((batch, -1))
-        vx = (state[:, 2] * torch.cos(rot) + state[:, 3] * torch.sin(rot)).reshape((batch, -1))
-        vy = (state[:, 3] * torch.cos(rot) - state[:, 2] * torch.sin(rot)).reshape((batch, -1))
-        radius = state[:, 4].reshape((batch, -1))
-        if self.kinematics == "unicycle":
-            theta = (state[:, 8] - rot).reshape((batch, -1))
-        else:
-            theta = torch.zeros_like(v_pref)
-        vx1 = (state[:, 11] * torch.cos(rot) + state[:, 12] * torch.sin(rot)).reshape((batch, -1))
-        vy1 = (state[:, 12] * torch.cos(rot) - state[:, 11] * torch.sin(rot)).reshape((batch, -1))
-        px1 = (state[:, 9] - state[:, 0]) * torch.cos(rot) + (state[:, 10] - state[:, 1]) * torch.sin(rot)
-        px1 = px1.reshape((batch, -1))
-        py1 = (state[:, 10] - state[:, 1]) * torch.cos(rot) - (state[:, 9] - state[:, 0]) * torch.sin(rot)
-        py1 = py1.reshape((batch, -1))
-        radius1 = state[:, 13].reshape((batch, -1))
+        dx = state[:, 5] - state[:, 0]
+        dy = state[:, 6] - state[:, 1]
+        rot = torch.atan2(dy, dx)
+        dg = torch.hypot(dx, dy)
+        v_pref = state[:, 7]
+        cos_rot = torch.cos(rot)
+        sin_rot = torch.sin(rot)
+        vx = state[:, 2] * cos_rot + state[:, 3] * sin_rot
+        vy = state[:, 3] * cos_rot - state[:, 2] * sin_rot
+        radius = state[:, 4]
+        theta = (state[:, 8] - rot) if self.kinematics == "unicycle" else torch.zeros_like(v_pref)
+        vx1 = state[:, 11] * cos_rot + state[:, 12] * sin_rot
+        vy1 = state[:, 12] * cos_rot - state[:, 11] * sin_rot
+        rel_x1 = state[:, 9] - state[:, 0]
+        rel_y1 = state[:, 10] - state[:, 1]
+        px1 = rel_x1 * cos_rot + rel_y1 * sin_rot
+        py1 = rel_y1 * cos_rot - rel_x1 * sin_rot
+        radius1 = state[:, 13]
         radius_sum = radius + radius1
-        da = torch.norm(
-            torch.cat(
-                [(state[:, 0] - state[:, 9]).reshape((batch, -1)), (state[:, 1] - state[:, 10]).reshape((batch, -1))],
-                dim=1,
-            ),
-            2,
-            dim=1,
-            keepdim=True,
-        )
-        return torch.cat([dg, v_pref, theta, radius, vx, vy, px1, py1, vx1, vy1, radius1, da, radius_sum], dim=1)
+        da = torch.hypot(rel_x1, rel_y1)
+        return torch.stack([dg, v_pref, theta, radius, vx, vy, px1, py1, vx1, vy1, radius1, da, radius_sum], dim=1)
 
     def predict(self, state):
         raise NotImplementedError
@@ -219,41 +216,116 @@ class _MultiHumanRL(_CADRL):
 
         if self.reach_destination(state):
             return ActionXY(0, 0) if self.kinematics == "holonomic" else ActionRot(0, 0)
-        if self.action_space is None:
+        if self.action_space is None or self._action_table is None:
             self.build_action_space(state.self_state.v_pref)
 
-        occupancy_maps = None
         probability = np.random.random()
         if self.phase == "train" and probability < self.epsilon:
             max_action = self.action_space[np.random.choice(len(self.action_space))]
-        else:
-            self.action_values = list()
-            max_value = float("-inf")
-            max_action = None
-            for action in self.action_space:
-                next_self_state = self.propagate(state.self_state, action)
-                if self.query_env:
-                    next_human_states, reward, done, info = self.env.onestep_lookahead(action)
+            self.last_state = self._transform(state)
+            return max_action
+
+        infer_ctx = torch.inference_mode() if self.phase != "train" else contextlib.nullcontext()
+        with infer_ctx:
+            if self.query_env:
+                occupancy_maps = None
+                self.action_values = []
+                max_value = float("-inf")
+                max_action = None
+                for action in self.action_space:
+                    next_self_state = self.propagate(state.self_state, action)
+                    next_human_states, reward, _done, _info = self.env.onestep_lookahead(action)
+                    batch_next_states = torch.cat(
+                        [torch.Tensor([next_self_state + next_human_state]).to(self.device) for next_human_state in next_human_states],
+                        dim=0,
+                    )
+                    rotated_batch_input = self.rotate(batch_next_states).unsqueeze(0)
+                    if self.with_om:
+                        if occupancy_maps is None:
+                            occupancy_maps = self._build_occupancy_maps(next_human_states).unsqueeze(0)
+                        rotated_batch_input = torch.cat([rotated_batch_input, occupancy_maps.to(self.device)], dim=2)
+                    next_state_value = float(self.model(rotated_batch_input).item())
+                    value = reward + pow(self.gamma, self.time_step * state.self_state.v_pref) * next_state_value
+                    self.action_values.append(value)
+                    if value > max_value:
+                        max_value = value
+                        max_action = action
+                if max_action is None:
+                    raise ValueError("Value network is not well trained.")
+            else:
+                ss = state.self_state
+                dt = float(self.time_step)
+                num_actions = len(self.action_space)
+                act_tbl = self._action_table
+                if self.kinematics == "holonomic":
+                    nvx = act_tbl[:, 0]
+                    nvy = act_tbl[:, 1]
+                    npx = ss.px + nvx * dt
+                    npy = ss.py + nvy * dt
+                    ntheta = np.full(num_actions, float(ss.theta), dtype=np.float64)
                 else:
-                    next_human_states = [self.propagate(human_state, ActionXY(human_state.vx, human_state.vy)) for human_state in state.human_states]
-                    reward = self._compute_reward(next_self_state, next_human_states)
-                batch_next_states = torch.cat(
-                    [torch.Tensor([next_self_state + next_human_state]).to(self.device) for next_human_state in next_human_states],
-                    dim=0,
-                )
-                rotated_batch_input = self.rotate(batch_next_states).unsqueeze(0)
+                    av = act_tbl[:, 0]
+                    ar = act_tbl[:, 1]
+                    ntheta = float(ss.theta) + ar
+                    nvx = av * np.cos(ntheta)
+                    nvy = av * np.sin(ntheta)
+                    npx = ss.px + nvx * dt
+                    npy = ss.py + nvy * dt
+
+                raw_humans = list(state.human_states) if state.human_states is not None else []
+                has_real_humans = len(raw_humans) > 0
+                eff_humans = raw_humans if has_real_humans else [ObservableState(ss.px + _ABSENT_HUMAN_OFFSET, ss.py + _ABSENT_HUMAN_OFFSET, 0.0, 0.0, ss.radius)]
+                num_humans = len(eff_humans)
+
+                h_vx = np.array([float(h.vx) for h in eff_humans], dtype=np.float64)
+                h_vy = np.array([float(h.vy) for h in eff_humans], dtype=np.float64)
+                h_px = np.array([float(h.px) for h in eff_humans], dtype=np.float64) + h_vx * dt
+                h_py = np.array([float(h.py) for h in eff_humans], dtype=np.float64) + h_vy * dt
+                h_rad = np.array([float(h.radius) for h in eff_humans], dtype=np.float64)
+
+                reaching_goal = np.hypot(npx - float(ss.gx), npy - float(ss.gy)) < float(ss.radius)
+                rewards = np.zeros(num_actions, dtype=np.float64)
+                if has_real_humans:
+                    dists = np.hypot(npx[:, None] - h_px[None, :], npy[:, None] - h_py[None, :]) - float(ss.radius) - h_rad[None, :]
+                    collision = np.any(dists < 0.0, axis=1)
+                    dmin = np.min(dists, axis=1)
+                    close_mask = dmin < 0.2
+                    rewards[close_mask] = (dmin[close_mask] - 0.2) * 0.5 * dt
+                    rewards[reaching_goal] = 1.0
+                    rewards[collision] = -0.25
+                else:
+                    rewards[reaching_goal] = 1.0
+
+                joint_np = np.empty((num_actions, num_humans, 14), dtype=np.float32)
+                joint_np[:, :, 0] = npx.astype(np.float32)[:, None]
+                joint_np[:, :, 1] = npy.astype(np.float32)[:, None]
+                joint_np[:, :, 2] = nvx.astype(np.float32)[:, None]
+                joint_np[:, :, 3] = nvy.astype(np.float32)[:, None]
+                joint_np[:, :, 4] = np.float32(ss.radius)
+                joint_np[:, :, 5] = np.float32(ss.gx)
+                joint_np[:, :, 6] = np.float32(ss.gy)
+                joint_np[:, :, 7] = np.float32(ss.v_pref)
+                joint_np[:, :, 8] = ntheta.astype(np.float32)[:, None]
+                joint_np[:, :, 9] = h_px.astype(np.float32)[None, :]
+                joint_np[:, :, 10] = h_py.astype(np.float32)[None, :]
+                joint_np[:, :, 11] = h_vx.astype(np.float32)[None, :]
+                joint_np[:, :, 12] = h_vy.astype(np.float32)[None, :]
+                joint_np[:, :, 13] = h_rad.astype(np.float32)[None, :]
+
+                flat_states = torch.from_numpy(joint_np.reshape(num_actions * num_humans, 14)).to(self.device)
+                rotated_batch_input = self.rotate(flat_states).view(num_actions, num_humans, -1)
                 if self.with_om:
-                    if occupancy_maps is None:
-                        occupancy_maps = self._build_occupancy_maps(next_human_states).unsqueeze(0)
-                    rotated_batch_input = torch.cat([rotated_batch_input, occupancy_maps.to(self.device)], dim=2)
-                next_state_value = self.model(rotated_batch_input).data.item()
-                value = reward + pow(self.gamma, self.time_step * state.self_state.v_pref) * next_state_value
-                self.action_values.append(value)
-                if value > max_value:
-                    max_value = value
-                    max_action = action
-            if max_action is None:
-                raise ValueError("Value network is not well trained.")
+                    next_human_obs = [ObservableState(float(h_px[i]), float(h_py[i]), float(h_vx[i]), float(h_vy[i]), float(h_rad[i])) for i in range(num_humans)]
+                    om = self._build_occupancy_maps(next_human_obs).to(self.device).unsqueeze(0).expand(num_actions, -1, -1)
+                    rotated_batch_input = torch.cat([rotated_batch_input, om], dim=2)
+
+                next_state_values = self.model(rotated_batch_input).squeeze(1).detach().cpu().numpy().astype(np.float64)
+                discount = pow(self.gamma, dt * float(ss.v_pref))
+                values = rewards + discount * next_state_values
+                self.action_values = values.tolist()
+                if not np.all(np.isfinite(values)):
+                    raise ValueError("Value network is not well trained.")
+                max_action = self.action_space[int(np.argmax(values))]
 
         if self.phase == "train":
             self.last_state = self._transform(state)
@@ -280,12 +352,25 @@ class _MultiHumanRL(_CADRL):
         return 0.0
 
     def _transform(self, state) -> torch.Tensor:
+        eff_humans = (
+            list(state.human_states)
+            if state.human_states
+            else [
+                ObservableState(
+                    state.self_state.px + _ABSENT_HUMAN_OFFSET,
+                    state.self_state.py + _ABSENT_HUMAN_OFFSET,
+                    0.0,
+                    0.0,
+                    state.self_state.radius,
+                )
+            ]
+        )
         state_tensor = torch.cat(
-            [torch.Tensor([state.self_state + human_state]).to(self.device) for human_state in state.human_states],
+            [torch.Tensor([state.self_state + human_state]).to(self.device) for human_state in eff_humans],
             dim=0,
         )
         if self.with_om:
-            occupancy_maps = self._build_occupancy_maps(state.human_states)
+            occupancy_maps = self._build_occupancy_maps(eff_humans)
             return torch.cat([self.rotate(state_tensor), occupancy_maps.to(self.device)], dim=1)
         return self.rotate(state_tensor)
 
@@ -295,10 +380,11 @@ class _MultiHumanRL(_CADRL):
     def _build_occupancy_maps(self, human_states) -> torch.Tensor:
         occupancy_maps = []
         for human in human_states:
-            other_humans = np.concatenate(
-                [np.array([(o.px, o.py, o.vx, o.vy)]) for o in human_states if o is not human],
-                axis=0,
-            )
+            others = [np.array([(o.px, o.py, o.vx, o.vy)]) for o in human_states if o is not human]
+            if not others:
+                occupancy_maps.append([np.zeros(self.cell_num**2 * self.om_channel_size, dtype=np.float32)])
+                continue
+            other_humans = np.concatenate(others, axis=0)
             other_px = other_humans[:, 0] - human.px
             other_py = other_humans[:, 1] - human.py
             human_velocity_angle = np.arctan2(human.vy, human.vx)
@@ -386,8 +472,9 @@ class _SARLValueNetwork(nn.Module):
             attention_input = mlp1_output
         scores = self.attention(attention_input).view(size[0], size[1], 1).squeeze(dim=2)
         scores_exp = torch.exp(scores) * (scores != 0).float()
-        weights = (scores_exp / torch.sum(scores_exp, dim=1, keepdim=True)).unsqueeze(2)
-        self.attention_weights = weights[0, :, 0].data.cpu().numpy()
+        denom = torch.sum(scores_exp, dim=1, keepdim=True).clamp_min(1e-12)
+        weights = (scores_exp / denom).unsqueeze(2)
+        self.attention_weights = weights[0, :, 0].detach().cpu().numpy()
         features = mlp2_output.view(size[0], size[1], -1)
         weighted_feature = torch.sum(torch.mul(weights, features), dim=1)
         joint_state = torch.cat([self_state, weighted_feature], dim=1)

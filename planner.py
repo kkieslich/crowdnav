@@ -8,6 +8,7 @@ import os
 import pathlib
 from collections.abc import Mapping
 
+import numpy as np
 from arena_planners.sdk import load_manifest, main_loop
 from policy import SARLPolicy
 from state import FullState, JointState, ObservableState
@@ -15,7 +16,9 @@ from state import FullState, JointState, ObservableState
 _V_PREF: float = 1.0
 _RADIUS: float = 0.3
 _TIME_STEP: float = 0.25
-_ABSENT_DIST: float = 15.0  # crowd_sim parks absent humans at (15, 15)
+_SENSING_HORIZON_M: float = 10.0
+_SENSING_HORIZON_SQ: float = _SENSING_HORIZON_M * _SENSING_HORIZON_M
+_MAX_NEARBY_HUMANS: int = 24
 _HF_REPO = "arena-rosnav/cd-sarl"
 _HF_FILENAME = "rl_model.pth"
 _EXPECTED_SHA256 = "d1a3da16736809bf3e0f90a5743630972d9f4ac3fa2c7ef2f833244eff1ac4b8"
@@ -34,7 +37,6 @@ def _resolve_weights_path(explicit: pathlib.Path | None = None) -> pathlib.Path:
     if local_dest.is_file() and local_dest.stat().st_size > 0:
         return local_dest
 
-    # Check pre-populated container weights directories ($ARENA_HF_WEIGHTS_DIR / $HF_HOME).
     hf_weights_dir = os.environ.get("ARENA_HF_WEIGHTS_DIR", "")
     if hf_weights_dir:
         for cand in (
@@ -66,8 +68,7 @@ def _resolve_weights_path(explicit: pathlib.Path | None = None) -> pathlib.Path:
         if isinstance(cached, str):
             cpath = pathlib.Path(cached)
             if cpath.is_file() and cpath.stat().st_size > 0:
-                digest = hashlib.sha256(cpath.read_bytes()).hexdigest()
-                if digest == _EXPECTED_SHA256:
+                if hashlib.sha256(cpath.read_bytes()).hexdigest() == _EXPECTED_SHA256:
                     return cpath
     except Exception:
         pass
@@ -88,7 +89,10 @@ def _build_policy(weights_path: pathlib.Path | None = None, *, device: str | Non
     p = SARLPolicy()
     p.configure(config)
 
-    target_device = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
+    env_device = os.environ.get("ARENA_CROWDNAV_DEVICE", "").strip()
+    target_device = torch.device(device if device is not None else (env_device or "cpu"))
+    if target_device.type == "cpu":
+        torch.set_num_threads(int(os.environ.get("ARENA_CROWDNAV_THREADS", "1")))
     try:
         state_dict = torch.load(str(resolved_weights), map_location=target_device, weights_only=True)
     except TypeError:
@@ -105,6 +109,7 @@ def _build_policy(weights_path: pathlib.Path | None = None, *, device: str | Non
         raise RuntimeError(f"CrowdNav strict state_dict load failed for {resolved_weights}: {exc}") from exc
 
     p.model.to(target_device)
+    p.model.eval()
     p.set_device(target_device)
     p.set_phase("test")
     p.time_step = _TIME_STEP
@@ -119,8 +124,30 @@ def _ensure_policy() -> SARLPolicy:
     return _policy
 
 
+def _filter_nearby_humans(px: float, py: float, peds: object) -> list[ObservableState]:
+    if peds is None:
+        return []
+    arr = np.asarray(peds, dtype=np.float64)
+    if arr.size == 0:
+        return []
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    dx = arr[:, 1] - px
+    dy = arr[:, 2] - py
+    d2 = dx * dx + dy * dy
+    idx = np.flatnonzero(d2 <= _SENSING_HORIZON_SQ)
+    if idx.size == 0:
+        return []
+    if idx.size > _MAX_NEARBY_HUMANS:
+        sub_d2 = d2[idx]
+        order = np.argsort(sub_d2, kind="mergesort")[:_MAX_NEARBY_HUMANS]
+        idx = idx[order]
+    sel = arr[idx]
+    return [ObservableState(float(r[1]), float(r[2]), float(r[3]), float(r[4]), _RADIUS) for r in sel]
+
+
 def step(features: dict) -> list[float]:
-    """Map features dict to CrowdNav action, return [vx, vy]."""
+    """Map features dict to CrowdNav action, return [vx, vy] (holonomic)."""
     pol = _ensure_policy()
 
     robot_pose = features.get("robot_pose")
@@ -131,32 +158,12 @@ def step(features: dict) -> list[float]:
     vx, vy = float(robot_state[2]), float(robot_state[3])
 
     goal_pose = features.get("goal_pose")
-    target: tuple[float, float] | None = None
-    if goal_pose is not None:
-        target = (float(goal_pose[0]), float(goal_pose[1]))
-    if target is None:
+    if goal_pose is None:
         return [0.0, 0.0]
-    gx, gy = target
+    gx, gy = float(goal_pose[0]), float(goal_pose[1])
 
     self_state = FullState(px, py, vx, vy, _RADIUS, gx, gy, _V_PREF, theta)
-
-    human_states = []
-    peds = features.get("pedestrians")
-    if peds is not None:
-        for ped in peds:
-            human_states.append(
-                ObservableState(
-                    float(ped[1]),
-                    float(ped[2]),
-                    float(ped[3]),
-                    float(ped[4]),
-                    _RADIUS,
-                )
-            )
-
-    if not human_states:
-        human_states.append(ObservableState(px + _ABSENT_DIST, py + _ABSENT_DIST, 0.0, 0.0, _RADIUS))
-
+    human_states = _filter_nearby_humans(px, py, features.get("pedestrians"))
     joint_state = JointState(self_state, human_states)
     action = pol.predict(joint_state)
     return [float(action.vx), float(action.vy)]
@@ -166,6 +173,7 @@ def on_reset(episode_id: str, initial_state: dict | None) -> None:
     del episode_id, initial_state
     if _policy is not None:
         _policy.action_space = None
+        _policy._action_table = None
 
 
 if __name__ == "__main__":
