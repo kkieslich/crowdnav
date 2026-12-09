@@ -125,7 +125,7 @@ def _ensure_policy() -> SARLPolicy:
 
 
 def _filter_nearby_humans(px: float, py: float, peds: object) -> list[ObservableState]:
-    if not peds and not isinstance(peds, np.ndarray):
+    if peds is None:
         return []
     if isinstance(peds, np.ndarray):
         if peds.size == 0:
@@ -141,6 +141,8 @@ def _filter_nearby_humans(px: float, py: float, peds: object) -> list[Observable
             idx = idx[np.argsort(d2[idx], kind="mergesort")[:_MAX_NEARBY_HUMANS]]
         return [ObservableState(float(r[1]), float(r[2]), float(r[3]), float(r[4]), _RADIUS) for r in arr[idx]]
 
+    if not peds:
+        return []
     h_sq = _SENSING_HORIZON_SQ
     nearby = [
         (d2, ped)
